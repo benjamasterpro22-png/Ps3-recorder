@@ -65,7 +65,7 @@ static int readpad(void){
 }
 
 typedef struct {int n,s;} Card;
-static Card me[3],bot[3],tm[3],tb[3]; static int um[3],ub[3],sel,pts[2],goal=30,stake,owner,nm,nb;
+static Card me[3],bot[3],tm[3],tb[3]; static int um[3],ub[3],sel,pts[2],goal=30,stake,owner,nm,nb,dm,bh,sang,mano_g;
 static jmp_buf home;
 static char msg[64];
 
@@ -105,12 +105,12 @@ static void table(int pick){
   text(20,14,3,0xf6e7c1,"VOS"); snprintf(t,8,"%d",pts[0]); text(20,36,6,0xf6e7c1,t);
   text(16,84,3,0xf6e7c1,"DON CACHO"); snprintf(t,8,"%d",pts[1]); text(20,106,6,0xf6e7c1,t);
   snprintf(t,8,"A %d",goal); text(20,138,1,0xffee88,t);
-  for(i=nb;i<3;i++) sprite(316+i*14,18,30,46,40);
+  for(i=0;i<bh;i++) sprite(316+i*14,18,30,46,40);
   for(i=0;i<3;i++){
     if(i<nb) sprite(180+i*95,78,54,84,idx(tb[i]));
     if(i<nm) sprite(208+i*95,122,54,84,idx(tm[i]));
   }
-  for(i=0;i<3;i++) if(!um[i]){
+  for(i=0;i<3;i++) if(i<dm&&!um[i]){
     int x=204+i*80,y=pick&&sel==i?234:244;
     if(pick&&sel==i) rect(x-3,y-3,78,117,0xffee00);
     sprite(x,y,72,111,idx(me[i]));
@@ -142,62 +142,130 @@ static int ask(const char *a,const char *b,const char *c,const char *d,int pick)
     for(i=0;i<4;i++) if(l[i] && (k&(1<<i))) return i;
   }
 }
-static void say(const char *s){ snprintf(msg,64,"%s",s); ask("SEGUIR",0,0,0,0); }
-
-/* El rival canta truco: devuelve 0 si la mano termina */
-static int botcalls(void){
-  int r;
-  snprintf(msg,64,"RIVAL CANTA %s",stake==1?"TRUCO":stake==2?"RETRUCO":"VALE CUATRO");
-  r=ask("QUIERO","NO QUIERO",0,0,0);
-  if(r==1){ pts[1]+=stake; return 0; }
-  stake++; owner=0; return 1;
+static u64 now(void){ u64 sec,ns; sysGetCurrentTime(&sec,&ns); return sec*1000+ns/1000000; }
+/* pausa automatica; X la saltea */
+static void hold(int ms){
+  u64 t=now();
+  while(now()-t<(u64)ms){ int k; table(0); frame(); k=readpad(); if(k&ST) pause_menu(); if(k&X) break; }
 }
-static int mecall(void){
-  int i,best=0; for(i=0;i<3;i++) if(!ub[i]&&val(bot[i])>best) best=val(bot[i]);
-  if(best>=9 || rand()%5==0){ stake++; owner=1; say("RIVAL DICE QUIERO"); return 1; }
-  say("RIVAL NO QUIERE"); pts[0]+=stake; return 0;
+static void say(const char *s){ snprintf(msg,64,"%s",s); hold(1300); }
+/* animacion de una carta de un lugar a otro */
+static void fly(int c,int ax,int ay,int aw,int ah,int bx,int by,int bw,int bhh,int ms){
+  u64 t0=now(); int t;
+  do{ t=(int)(now()-t0); if(t>ms) t=ms; table(0);
+    sprite(ax+(bx-ax)*t/ms,ay+(by-ay)*t/ms,aw+(bw-aw)*t/ms,ah+(bhh-ah)*t/ms,c); frame();
+  }while(t<ms);
+}
+static int over(void){
+  if(pts[0]>goal) pts[0]=goal; if(pts[1]>goal) pts[1]=goal;
+  return pts[0]==goal||pts[1]==goal;
+}
+static int none(const int *u){ return !u[0]&&!u[1]&&!u[2]; }
+/* 1 envido, 2 real, 3 falta, 0 volver */
+static int raise_menu(int ne,int r){
+  int k=ask(!r&&ne<2?"ENVIDO":0,"VOLVER",r?0:"REAL ENVIDO","FALTA ENVIDO",0);
+  return k==0?1:k==1?0:k==2?2:3;
+}
+static void duel(int who,int k){
+  static const char *N[4]={"","ENVIDO","REAL ENVIDO","FALTA ENVIDO"};
+  int sum=0,ne=0,r=0;
+  sang=1;
+  for(;;){
+    int prev=sum?sum:1,o=!who,a=0;
+    if(k==1){ sum+=2; ne++; }
+    if(k==2){ sum+=3; r=1; }
+    snprintf(msg,64,"%s %s",who?"CACHO":"VOS",N[k]);
+    if(o==0){
+      for(;;){ int x=ask("QUIERO","NO QUIERO",k<3?"SUBIR":0,0,0);
+        if(x==0){ a=0; break; }
+        if(x==1){ a=-1; break; }
+        a=raise_menu(ne,r); if(a) break; }
+    } else {
+      int b=envido(bot); hold(1000);
+      if(b>=31&&k<3&&rand()%2) a=r?3:2;
+      else if(b<(k==3?31:sum<=2?25:sum<=3?27:29)&&rand()%12) a=-1;
+    }
+    if(a<0){ pts[who]+=prev; say(o?"CACHO NO QUIERE":"NO QUERIDO"); return; }
+    if(!a) break;
+    k=a; who=o;
+  }
+  { int a=envido(me),b=envido(bot),g=a>b||(a==b&&mano_g==0)?0:1;
+    int resto=goal==30&&pts[0]<15&&pts[1]<15?goal-pts[g]:goal-(pts[0]>pts[1]?pts[0]:pts[1]);
+    pts[g]+=k==3?resto:sum;
+    snprintf(msg,64,"VOS %d  CACHO %d",a,b); hold(3000); }
+}
+static const char *TN[5]={"","","TRUCO","QUIERO RETRUCO","QUIERO VALE 4"};
+/* devuelve 0 si la mano termina */
+static int truco(int who,int first){
+  for(;;){
+    int lv=stake+1,env=first&&!sang&&stake==1;
+    snprintf(msg,64,"%s %s",who?"CACHO":"VOS",TN[lv]);
+    if(who){
+      int r=ask("QUIERO","NO QUIERO",env&&none(um)?"ENVIDO PRIMERO":0,lv<4?TN[lv+1]:0,0);
+      if(r==2){ int k=raise_menu(0,0); if(k){ duel(0,k); if(over()) return 0; } continue; }
+      if(r==1){ pts[1]+=stake; return 0; }
+      if(r==3){ stake=lv; who=0; continue; }
+      stake=lv; owner=0; return 1;
+    } else {
+      int i,best=0; hold(1000);
+      for(i=0;i<3;i++) if(!ub[i]&&val(bot[i])>best) best=val(bot[i]);
+      if(env&&none(ub)&&envido(bot)>=27){ say("ENVIDO ESTA PRIMERO"); duel(1,1); if(over()) return 0; continue; }
+      if(lv<4&&best>=12&&rand()%2){ stake=lv; who=1; continue; }
+      if(best>=9||rand()%5==0){ stake=lv; owner=1; say("CACHO QUIERE"); return 1; }
+      say("CACHO NO QUIERE"); pts[0]+=stake; return 0;
+    }
+  }
 }
 static void hand(int mano){
-  Card d[40],t; int i,j,k=0,turn=mano,n,w[3],sang=0;
+  Card d[40],t; int i,j,k=0,turn=mano,n,w[3];
   for(i=0;i<4;i++) for(j=1;j<=12;j++) if(j!=8&&j!=9){ d[k].n=j; d[k++].s=i; }
   for(i=39;i;i--){ j=rand()%(i+1); t=d[i]; d[i]=d[j]; d[j]=t; }
   for(i=0;i<3;i++){ me[i]=d[i]; bot[i]=d[i+3]; um[i]=ub[i]=0; }
-  stake=1; owner=-1; sel=0; nm=nb=0;
+  stake=1; owner=-1; sel=0; nm=nb=dm=bh=sang=0; mano_g=mano;
+  snprintf(msg,64,mano?"CACHO ES MANO":"SOS MANO");
+  for(i=0;i<6;i++){
+    if(!((i+mano)&1)){ fly(40,456,164,34,50,204+dm*80,244,72,111,180); dm++; }
+    else { fly(40,456,164,34,50,316+bh*14,18,30,46,180); bh++; }
+  }
   for(n=0;n<3;n++){
-    int p=-1,q=-1; msg[0]=0;
+    int p=-1,q=-1;
     for(j=0;j<2;j++,turn^=1){
       if(turn==0){
         for(;;){
-          int can=owner!=1&&stake<4, env=!n&&!sang&&stake==1, r;
+          int can=owner!=1&&stake<4,env=!n&&!sang&&stake==1,r;
+          if(over()) return;
           while(um[sel]) sel=(sel+1)%3;
-          r=ask("TIRAR CARTA","IRSE AL MAZO",env?"ENVIDO":0,can?(stake==1?"TRUCO":stake==2?"RETRUCO":"VALE CUATRO"):0,1);
+          r=ask("TIRAR CARTA","IRSE AL MAZO",env?"ENVIDO":0,can?TN[stake+1]:0,1);
           if(r==0) break;
-          if(r==1){ pts[1]+=stake; return; }
-          if(r==2){ int a=envido(me),b=envido(bot); sang=1;
-            if(b>=26){ int g=a>b||(a==b&&mano==0); pts[g?0:1]+=2; snprintf(msg,64,"VOS %d RIVAL %d",a,b); ask("SEGUIR",0,0,0,0); }
-            else { pts[0]++; say("RIVAL NO QUIERE"); }
-          }
-          if(r==3 && !mecall()) return;
-          if(pts[0]>=goal||pts[1]>=goal) return;
+          if(r==1){ pts[1]+=stake; say("TE FUISTE AL MAZO"); return; }
+          if(r==2){ int e=raise_menu(0,0); if(e) duel(0,e); continue; }
+          if(!truco(0,!n)) return;
         }
-        p=sel; um[p]=1; tm[nm++]=me[p];
+        p=sel; um[p]=1;
+        fly(idx(me[p]),204+p*80,234,72,111,208+n*95,122,54,84,300);
+        tm[nm++]=me[p];
       } else {
-        int need=p>=0?val(me[p]):0, low=-1, beat=-1;
-        if(owner!=0 && stake<4){ int high=0; for(i=0;i<3;i++) if(!ub[i]&&val(bot[i])>=10) high=1;
-          if(high && rand()%3==0 && !botcalls()) return; }
+        int need=p>=0?val(me[p]):0,low=-1,beat=-1,high=0;
+        if(!n&&!sang&&stake==1){ int b=envido(bot);
+          if(b>=27||rand()%9==0){ duel(1,b>=31?2:1); if(over()) return; } }
         for(i=0;i<3;i++) if(!ub[i]){
+          if(val(bot[i])>=10) high=1;
           if(low<0||val(bot[i])<val(bot[low])) low=i;
-          if(val(bot[i])>need && (beat<0||val(bot[i])<val(bot[beat]))) beat=i; }
-        q=beat>=0?beat:low; ub[q]=1; tb[nb++]=bot[q];
+          if(val(bot[i])>need&&(beat<0||val(bot[i])<val(bot[beat]))) beat=i; }
+        if(owner!=0&&stake<4&&high&&rand()%3==0&&!truco(1,!n)) return;
+        if(over()) return;
+        q=beat>=0?beat:low; hold(600); ub[q]=1; bh--;
+        fly(idx(bot[q]),316+bh*14,18,30,46,180+n*95,78,54,84,350);
+        tb[nb++]=bot[q];
       }
     }
     i=val(me[p]); j=val(bot[q]); w[n]=i>j?0:j>i?1:2;
-    say(w[n]==0?"GANASTE LA BAZA":w[n]==1?"BAZA DEL RIVAL":"PARDA");
+    say(w[n]==0?"GANASTE LA BAZA":w[n]==1?"BAZA DE CACHO":"PARDA");
     turn=w[n]==2?mano:w[n];
     { int g=-1;
       if(n==1){ if(w[0]==2) g=w[1]==2?-1:w[1]; else if(w[1]==2||w[1]==w[0]) g=w[0]; }
       if(n==2) g=w[2]!=2?w[2]:w[0]!=2?w[0]:mano;
-      if(g>=0){ pts[g]+=stake; return; } }
+      if(g>=0){ pts[g]+=stake; over(); say(g?"MANO PARA CACHO":"GANASTE LA MANO"); return; } }
   }
 }
 static void valores(void){
@@ -235,7 +303,7 @@ int main(void){
     if(opt==0){
       sysGetCurrentTime(&sec,&ns); srand(sec^ns); pts[0]=pts[1]=0;
       while(pts[0]<goal&&pts[1]<goal){ hand(mano); mano^=1; }
-      say(pts[0]>=goal?"GANASTE":"GANO DON CACHO");
+      snprintf(msg,64,pts[0]>=goal?"GANASTE":"GANO DON CACHO"); ask("VOLVER AL MENU",0,0,0,0);
     } else if(opt==4) info="START PAUSA";
     else if(opt==5) valores();
     else if(opt==6) exit(0);
