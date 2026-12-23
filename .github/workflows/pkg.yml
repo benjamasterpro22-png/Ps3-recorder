@@ -1,0 +1,13 @@
+name: PKG
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: flipacholas/ps3devextra:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make
+      - uses: actions/upload-artifact@v4
+        with:
+          name: truco-pkg
+          path: truco.pkg
