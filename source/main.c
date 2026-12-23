@@ -78,6 +78,7 @@ static int readpad(void){
 typedef struct {int n,s;} Card;
 static Card me[3],bot[3],tm[3],tb[3]; static int um[3],ub[3],sel,pts[2],goal=30,stake,owner,nm,nb,dm,bh,sang,mano_g;
 static jmp_buf home;
+static int nfd=-1,online,paired,host;
 static int known,turn,tw[3],club=-1,rival=-1;
 static const char *CL[30]={"ARGENTINOS JRS","ATL TUCUMAN","BANFIELD","BARRACAS CENTRAL","BELGRANO","BOCA JUNIORS","CENTRAL CORDOBA","DEF Y JUSTICIA","DEP MADRYN","ESTUDIANTES LP","GIMNASIA LP","GIMNASIA MZA","GODOY CRUZ","HURACAN","INDEP RIVADAVIA","INDEPENDIENTE","INSTITUTO","LANUS","NEWELLS","PLATENSE","RACING","RIESTRA","RIVER PLATE","ROSARIO CENTRAL","SAN LORENZO","SARMIENTO","TALLERES","TIGRE","UNION","VELEZ"};
 static char shout[32]; static int shouty; static const char *extra;
@@ -158,7 +159,8 @@ static void table(int pick){
   { static int last; if(pts[0]+pts[1]>last) play(2,S_PUNTO); last=pts[0]+pts[1]; }
   blit(mesa_bin,1280,720,0,0,640,360);
   text(12,16,2,0xf6e7c1,club<0?"VOS":CL[club]); snprintf(t,8,"%d",pts[0]); text(20,36,6,0xf6e7c1,t);
-  text(12,86,2,0xf6e7c1,rival<0?"DON CACHO":CL[rival]);
+  text(12,86,2,0xf6e7c1,online?"RIVAL":rival<0?"DON CACHO":CL[rival]);
+  if(online){ rect(258,6,58,58,0x3a2010); rect(312,2,144,18,0x3a2010); text(316,6,2,0xf6e7c1,"RIVAL"); }
   if(rival>=0){ rect(258,6,58,58,0x3a2010); crest(261,9,52,rival); rect(312,2,144,18,0x3a2010); text(316,6,2,0xf6e7c1,CL[rival]); } snprintf(t,8,"%d",pts[1]); text(20,106,6,0xf6e7c1,t);
   snprintf(t,8,"A %d",goal); text(20,138,1,0xffee88,t);
   for(i=0;i<bh;i++) sprite(316+i*14,18,30,46,40);
@@ -177,7 +179,8 @@ static void table(int pick){
   text(10,286,2,0xf6e7c1,msg);
   text(556,8,2,0xf6e7c1,"START PAUSA");
 }
-static void frame(void){ flip(); sysUtilCheckCallback(); if(quit) exit(0); }
+static void net_poll(void);
+static void frame(void){ flip(); sysUtilCheckCallback(); if(quit) exit(0); net_poll(); }
 static void pause_menu(void){
   int k;
   for(;;){
@@ -281,30 +284,149 @@ static int raise_menu(int ne,int r){
   int k=ask(!r&&ne<2?"ENVIDO":0,"VOLVER",r?0:"REAL ENVIDO","FALTA ENVIDO",0);
   return k==0?1:k==1?0:k==2?2:3;
 }
+/* ---- red: MQTT ---- */
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0x80
+#endif
+#define LOBBY "trucocriollo/v1/lobby"
+typedef struct{ char c; int v; } Act;
+static char myid[9],peer[9]; static Act cola[32]; static int qh,qt,rxlen,caida; static u32 seed;
+static u64 last_rx,last_tx;
+static u64 now(void);
+static void publish(const char *top,const char *m){
+  unsigned char b[128]; int tl=strlen(top),ml=strlen(m);
+  b[0]=0x30; b[1]=2+tl+ml; b[2]=0; b[3]=tl; memcpy(b+4,top,tl); memcpy(b+4+tl,m,ml);
+  if(send(nfd,b,4+tl+ml,0)!=4+tl+ml) caida=1;
+}
+static void publish_to(const char *id,const char *m){ char t[48]; snprintf(t,48,"trucocriollo/v1/p/%s",id); publish(t,m); }
+static void subscribe(const char *top){
+  unsigned char b[80]; int tl=strlen(top);
+  b[0]=0x82; b[1]=5+tl; b[2]=0; b[3]=1; b[4]=0; b[5]=tl; memcpy(b+6,top,tl); b[6+tl]=0;
+  if(send(nfd,b,7+tl,0)!=7+tl) caida=1;
+}
+/* 1 si hay un mensaje completo (sin bloquear) */
+static int receive(char *m){
+  static unsigned char b[1024]; int r;
+  r=recv(nfd,b+rxlen,sizeof b-rxlen,MSG_DONTWAIT);
+  if(r>0) rxlen+=r; else if(r==0) caida=1;
+  while(rxlen>=2){
+    int n=b[1]+2,got=0;
+    if(b[1]&0x80){ rxlen=0; break; }
+    if(rxlen<n) break;
+    if((b[0]&0xf0)==0x30&&n>4){ int tl=b[2]<<8|b[3],ml=n-4-tl;
+      if(ml>0&&ml<40){ memcpy(m,b+4+tl,ml); m[ml]=0; got=1; } }
+    memmove(b,b+n,rxlen-n); rxlen-=n;
+    if(got) return 1;
+  }
+  return 0;
+}
+static void handle(const char *m){
+  char id[9],o[48];
+  if(m[0]=='H'||m[0]=='P') last_rx=now();
+  if(m[0]=='P'&&paired&&qt-qh<32){ cola[qt%32].c=m[1]; cola[qt%32].v=m[2]-'0'; qt++; }
+  if(m[0]=='X'&&paired) caida=1;
+  if(strlen(m)<9) return;
+  memcpy(id,m+1,8); id[8]=0;
+  if(m[0]=='B'&&!paired&&strcmp(myid,id)<0){ snprintf(o,48,"I%s%02d%u",myid,goal,(unsigned)seed); publish_to(id,o); }
+  if(m[0]=='I'&&!paired&&strlen(m)>11){
+    strcpy(peer,id); goal=m[9]=='1'?15:30; seed=strtoul(m+11,0,10); paired=1; host=0; last_rx=now();
+    snprintf(o,48,"A%s",myid); publish_to(peer,o); }
+  if(m[0]=='A'){
+    if(!paired){ strcpy(peer,id); paired=1; host=1; last_rx=now(); }
+    else if(strcmp(id,peer)) publish_to(id,"X"); }
+}
+static void net_poll(void){
+  char m[48]; u64 t;
+  if(nfd<0) return;
+  while(receive(m)) handle(m);
+  t=now();
+  if(t-last_tx>2000){ last_tx=t;
+    if(paired) publish_to(peer,"H"); else { snprintf(m,48,"B%s",myid); publish(LOBBY,m); } }
+  if(caida||(paired&&t-last_rx>30000)) longjmp(home,2);
+}
+static void net_send(Act a){ char m[4]={'P',a.c,'0'+a.v,0}; publish_to(peer,m); }
+static Act net_get(void){
+  while(qh==qt){
+    int k; table(0); text(490,230,2,0xf6e7c1,"ESPERANDO AL"); text(490,246,2,0xf6e7c1,"RIVAL");
+    frame(); k=readpad(); if(k&ST) pause_menu(); }
+  return cola[qh++%32];
+}
+static Act act(char c,int v){ Act a; a.c=c; a.v=v; return a; }
+static const char *TN[5]={"","","TRUCO","QUIERO RETRUCO","QUIERO VALE 4"};
+/* ---- decisiones: mis botones, la compu o el rival online ---- */
+static Act turno(int who,int n){
+  Act a;
+  if(!who){
+    for(;;){
+      int can=owner!=1&&stake<4,env=!n&&!sang&&stake==1,r;
+      while(um[sel]) sel=(sel+1)%3;
+      r=ask("TIRAR CARTA","IRSE AL MAZO",env?"ENVIDO":0,can?TN[stake+1]:0,1);
+      if(r==0) a=act('C',sel); else if(r==1) a=act('M',0); else if(r==3) a=act('T',0);
+      else { int e=raise_menu(0,0); if(!e) continue; a=act('E',e); }
+      break;
+    }
+    if(online) net_send(a);
+    return a;
+  }
+  if(online) return net_get();
+  if(!n&&!sang&&stake==1){ float e=probE();
+    if((e>.62f&&!(e>.9f&&luck(25)))||luck(9)) return act('E',pts[0]>=goal-3&&e>.5f?3:e>.88f&&luck(50)?2:1); }
+  if(owner!=0&&stake<4&&pts[1]+stake<goal){ float p=prob(-1);
+    if((p>.72f&&!(!n&&p>.9f&&luck(40)))||(p<.35f&&luck(n?15:6))) return act('T',0); }
+  { int i,q=0; float best=-9;
+    for(i=0;i<3;i++) if(!ub[i]){ float v=prob(i)-val(bot[i])*.003f; if(v>best){ best=v; q=i; } }
+    hold(600); return act('C',q); }
+}
+static Act resp_envido(int who,int k,int ne,int r,int sum,int prev){
+  Act a;
+  if(!who){
+    int more=k<3,x;
+    extra=more&&!r&&ne<2?"ENVIDO":0;
+    x=ask("QUIERO","NO QUIERO",more&&!r?"REAL ENVIDO":0,more?"FALTA ENVIDO":0,0);
+    extra=0;
+    a=x==0?act('Q',0):x==1?act('N',0):act('E',x==4?1:x);
+    if(online) net_send(a);
+    return a;
+  }
+  if(online) return net_get();
+  { float p=probE(); hold(1400);
+    if(k<3&&p>.85f&&luck(60)) return act('E',r||(p>.93f&&luck(50))?3:2);
+    return act(p>(k==3?.7f:sum>2?.6f:.45f)||luck(6)||pts[0]+prev>=goal?'Q':'N',0); }
+}
+static Act resp_truco(int who,int lv,int env){
+  Act a;
+  if(!who){
+    for(;;){
+      int r=ask("QUIERO","NO QUIERO",env?"ENVIDO PRIMERO":0,lv<4?TN[lv+1]:0,0);
+      if(r==2){ int e=raise_menu(0,0); if(!e) continue; a=act('E',e); }
+      else a=act(r==0?'Q':r==1?'N':'U',0);
+      break;
+    }
+    if(online) net_send(a);
+    return a;
+  }
+  if(online) return net_get();
+  hold(1400);
+  if(env&&envido(bot)>=27) return act('E',1);
+  { float p=prob(-1);
+    if(lv<4&&((p>.78f&&luck(75))||(p<.2f&&luck(7)))) return act('U',0);
+    return act(pts[0]+stake>=goal||p>.34f+rand()%12/100.f||luck(5)?'Q':'N',0); }
+}
 static void duel(int who,int k){
   static const char *N[4]={"","ENVIDO","REAL ENVIDO","FALTA ENVIDO"};
   int sum=0,ne=0,r=0;
   sang=1;
   for(;;){
-    int prev=sum?sum:1,o=!who,a=0;
+    int prev=sum?sum:1,o=!who; Act a;
+    if(k<1||k>3) k=1;
     if(k==1){ sum+=2; ne++; }
     if(k==2){ sum+=3; r=1; }
     call(who,N[k]);
-    if(o==0){
-      int more=k<3,x;
-      extra=more&&!r&&ne<2?"ENVIDO":0;
-      x=ask("QUIERO","NO QUIERO",more&&!r?"REAL ENVIDO":0,more?"FALTA ENVIDO":0,0);
-      extra=0;
-      a=x==0?0:x==1?-1:x==4?1:x;
-    } else {
-      float p=probE(); hold(1400);
-      if(k<3&&p>.85f&&luck(60)) a=r||(p>.93f&&luck(50))?3:2;
-      else if(!(p>(k==3?.7f:sum>2?.6f:.45f)||luck(6)||pts[0]+prev>=goal)) a=-1;
-    }
+    a=resp_envido(o,k,ne,r,sum,prev);
     shout[0]=0;
-    if(a<0){ pts[who]+=prev; sing(o,"NO QUIERO"); return; }
-    if(!a){ sing(o,"QUIERO"); break; }
-    k=a; who=o;
+    if(a.c=='N'){ pts[who]+=prev; sing(o,"NO QUIERO"); return; }
+    if(a.c!='E'){ sing(o,"QUIERO"); break; }
+    k=a.v; who=o;
   }
   { int a=envido(me),b=envido(bot),g=a>b||(a==b&&mano_g==0)?0:1;
     int first=mano_g?b:a,second=mano_g?a:b; char t[32];
@@ -315,35 +437,24 @@ static void duel(int who,int k){
     pts[g]+=k==3?resto:sum;
     snprintf(msg,64,g?"ENVIDO DEL RIVAL":"ENVIDO TUYO"); }
 }
-static const char *TN[5]={"","","TRUCO","QUIERO RETRUCO","QUIERO VALE 4"};
 /* devuelve 0 si la mano termina */
 static int truco(int who,int first){
   for(;;){
-    int lv=stake+1,env=first&&!sang&&stake==1;
+    int lv=stake+1,env=first&&!sang&&stake==1,o=!who; Act a;
     call(who,TN[lv]);
-    if(who){
-      int r=ask("QUIERO","NO QUIERO",env&&none(um)?"ENVIDO PRIMERO":0,lv<4?TN[lv+1]:0,0);
-      shout[0]=0;
-      if(r==2){ int k=raise_menu(0,0); if(k){ sing(0,"ENVIDO ESTA PRIMERO"); duel(0,k); if(over()) return 0; } continue; }
-      if(r==1){ sing(0,"NO QUIERO"); pts[1]+=stake; return 0; }
-      if(r==3){ stake=lv; who=0; continue; }
-      stake=lv; owner=0; sing(0,"QUIERO"); return 1;
-    } else {
-      float p; hold(1400);
-      if(env&&none(ub)&&envido(bot)>=27){ sing(1,"ENVIDO ESTA PRIMERO"); duel(1,1); if(over()) return 0; continue; }
-      p=prob(-1);
-      if(lv<4&&((p>.78f&&luck(75))||(p<.2f&&luck(7)))){ stake=lv; who=1; continue; }
-      shout[0]=0;
-      if(pts[0]+stake>=goal||p>.34f+rand()%12/100.f||luck(5)){ stake=lv; owner=1; sing(1,"QUIERO"); return 1; }
-      sing(1,"NO QUIERO"); pts[0]+=stake; return 0;
-    }
+    a=resp_truco(o,lv,env&&none(o?ub:um));
+    shout[0]=0;
+    if(a.c=='E'){ sing(o,"ENVIDO ESTA PRIMERO"); duel(o,a.v); if(over()) return 0; continue; }
+    if(a.c=='N'){ sing(o,"NO QUIERO"); pts[who]+=stake; return 0; }
+    if(a.c=='U'&&lv<4){ stake=lv; who=o; continue; }
+    stake=lv; owner=o; sing(o,"QUIERO"); return 1;
   }
 }
 static void hand(int mano){
-  Card d[40],t; int i,j,k=0,n,*w=tw; turn=mano; known=-1; tw[0]=tw[1]=tw[2]=0;
+  Card d[40],t; int i,j,k=0,n,*w=tw,guest=online&&!host; turn=mano; known=-1; tw[0]=tw[1]=tw[2]=0;
   for(i=0;i<4;i++) for(j=1;j<=12;j++) if(j!=8&&j!=9){ d[k].n=j; d[k++].s=i; }
   for(i=39;i;i--){ j=rand()%(i+1); t=d[i]; d[i]=d[j]; d[j]=t; }
-  for(i=0;i<3;i++){ me[i]=d[i]; bot[i]=d[i+3]; um[i]=ub[i]=0; }
+  for(i=0;i<3;i++){ me[i]=d[i+(guest?3:0)]; bot[i]=d[i+(guest?0:3)]; um[i]=ub[i]=0; }
   stake=1; owner=-1; sel=0; nm=nb=dm=bh=sang=0; mano_g=mano;
   snprintf(msg,64,mano?"EL RIVAL ES MANO":"SOS MANO");
   play(2,S_REPARTIR);
@@ -354,40 +465,29 @@ static void hand(int mano){
   for(n=0;n<3;n++){
     int p=-1,q=-1;
     for(j=0;j<2;j++,turn^=1){
-      if(turn==0){
-        for(;;){
-          int can=owner!=1&&stake<4,env=!n&&!sang&&stake==1,r;
-          if(over()) return;
-          while(um[sel]) sel=(sel+1)%3;
-          r=ask("TIRAR CARTA","IRSE AL MAZO",env?"ENVIDO":0,can?TN[stake+1]:0,1);
-          if(r==0) break;
-          if(r==1){ pts[1]+=stake; sing(0,"ME VOY AL MAZO"); return; }
-          if(r==2){ int e=raise_menu(0,0); if(e) duel(0,e); continue; }
-          if(!truco(0,!n)) return;
-        }
-        p=sel; um[p]=1;
-        fly(idx(me[p]),204+p*80,234,72,111,208+n*95,122,54,84,300);
-        tm[nm++]=me[p];
-      } else {
-        float best=-9;
-        if(!n&&!sang&&stake==1){ float e=probE();
-          if((e>.62f&&!(e>.9f&&luck(25)))||luck(9)){
-            duel(1,pts[0]>=goal-3&&e>.5f?3:e>.88f&&luck(50)?2:1); if(over()) return; } }
-        if(owner!=0&&stake<4&&pts[1]+stake<goal){ float pr=prob(-1);
-          if(((pr>.72f&&!(!n&&pr>.9f&&luck(40)))||(pr<.35f&&luck(n?15:6)))&&!truco(1,!n)) return; }
+      int who=turn,c;
+      for(;;){
+        Act a;
         if(over()) return;
-        /* elige la carta con mas chances; a igualdad guarda la mas fuerte */
-        for(i=0;i<3;i++) if(!ub[i]){ float v=prob(i)-val(bot[i])*.003f; if(v>best){ best=v; q=i; } }
-        hold(600); ub[q]=1; bh--;
-        fly(idx(bot[q]),316+bh*14,18,30,46,180+n*95,78,54,84,350);
-        tb[nb++]=bot[q];
+        a=turno(who,n);
+        if(a.c=='M'){ pts[!who]+=stake; sing(who,"ME VOY AL MAZO"); return; }
+        if(a.c=='E'&&!sang){ duel(who,a.v); continue; }
+        if(a.c=='T'&&stake<4){ if(!truco(who,!n)) return; continue; }
+        c=a.v;
+        if(a.c=='C'&&c>=0&&c<3&&!(who?ub[c]:um[c])) break;
+        if(online) longjmp(home,2);
       }
+      if(!who){ p=c; um[p]=1;
+        fly(idx(me[p]),204+p*80,234,72,111,208+n*95,122,54,84,300);
+        tm[nm++]=me[p]; }
+      else { q=c; ub[q]=1; bh--;
+        fly(idx(bot[q]),316+bh*14,18,30,46,180+n*95,78,54,84,350);
+        tb[nb++]=bot[q]; }
     }
     i=val(me[p]); j=val(bot[q]); w[n]=i>j?0:j>i?1:2;
     say(w[n]==0?"GANASTE LA BAZA":w[n]==1?"BAZA DEL RIVAL":"PARDA");
     turn=w[n]==2?mano:w[n];
-    { int g=-1;
-      g=decide(w,n,mano);
+    { int g=decide(w,n,mano);
       if(g>=0){ pts[g]+=stake; over(); say(g?"MANO DEL RIVAL":"GANASTE LA MANO"); return; } }
   }
 }
@@ -533,39 +633,53 @@ static u32 resolver(void){
   }
   close(fd); return ip;
 }
-static int prueba(void){
-  unsigned char b[128]; char id[20],top[40],msg_[64]; int fd,tl; u32 ip; u64 t0;
-  paso("1 ACTIVANDO LA RED");
-  if(netInitialize()<0){ paso("FALLO LA RED DE LA PS3"); return 0; }
-  paso("2 BUSCANDO EL SERVIDOR");
-  if(!(ip=resolver())){ snprintf(msg_,48,"NO SE PUDO BUSCAR  ERROR %d",errno); paso(msg_); return 0; }
-  paso("3 CONECTANDO");
-  if((fd=dial(ip,1883))<0){ snprintf(msg_,48,"NO CONECTA  ERROR %d",errno); paso(msg_); return 0; }
-  snprintf(id,20,"ps3truco%08x",(unsigned)rand());
-  memcpy(b,"\x10\x1c\0\4MQTT\4\2\0\x3c\0\x10",14); memcpy(b+14,id,16);
-  if(send(fd,b,30,0)!=30||!readn(fd,b,4)||b[0]!=0x20||b[3]){ paso("EL SERVIDOR NO ACEPTO"); close(fd); return 0; }
-  paso("4 ENVIANDO UN MENSAJE DE PRUEBA");
-  snprintf(top,40,"trucocriollo/prueba/%08x",(unsigned)rand()); tl=strlen(top);
-  b[0]=0x82; b[1]=5+tl; b[2]=0; b[3]=1; b[4]=0; b[5]=tl; memcpy(b+6,top,tl); b[6+tl]=0;
-  if(send(fd,b,7+tl,0)!=7+tl||!readn(fd,b,5)||b[0]!=0x90){ paso("NO SE PUDO SUSCRIBIR"); close(fd); return 0; }
-  b[0]=0x30; b[1]=6+tl; b[2]=0; b[3]=tl; memcpy(b+4,top,tl); memcpy(b+4+tl,"hola",4);
-  t0=now();
-  if(send(fd,b,8+tl,0)!=8+tl||!readn(fd,b,8+tl)||memcmp(b+4+tl,"hola",4)){ paso("EL MENSAJE NO VOLVIO"); close(fd); return 0; }
-  snprintf(msg_,48,"IDA Y VUELTA %d MS",(int)(now()-t0)); paso(msg_);
-  close(fd); return 1;
-}
-static void online(void){
-  static int loaded;
+static int conectar(void){
+  static int red; unsigned char b[64]; int fd; u32 ip; char m[48];
   nreg=0;
-  if(!loaded){ sysModuleLoad(SYSMODULE_NET); loaded=1; }
-  paso(prueba()?"FUNCIONA EL ONLINE":"MANDA UNA FOTO DE ESTA PANTALLA");
-  do verlog(1); while(!(readpad()&O));
+  if(!red){ sysModuleLoad(SYSMODULE_NET); paso("CONECTANDO AL SERVIDOR"); if(netInitialize()<0) return -1; red=1; }
+  else paso("CONECTANDO AL SERVIDOR");
+  if(!(ip=resolver())||(fd=dial(ip,1883))<0) return -1;
+  snprintf(m,48,"ps3truco%s",myid);
+  memcpy(b,"\x10\x1c\0\4MQTT\4\2\0\x3c\0\x10",14); memcpy(b+14,m,16);
+  if(send(fd,b,30,0)!=30||!readn(fd,b,4)||b[0]!=0x20||b[3]){ close(fd); return -1; }
+  return fd;
+}
+static int migoal;
+static void cortar(void){
+  if(nfd>=0){ close(nfd); nfd=-1; }
+  online=paired=0; if(migoal){ goal=migoal; migoal=0; }
+}
+static void jugar_online(void){
+  u64 sec,ns,t0; int mano,mano_n=0; char t[48];
+  sysGetCurrentTime(&sec,&ns); srand(sec^ns); seed=rand();
+  snprintf(myid,9,"%08x",(unsigned)(ns^(sec<<12)^rand()));
+  if((nfd=conectar())<0){ paso("NO SE PUDO CONECTAR"); do verlog(1); while(!(readpad()&O)); return; }
+  paired=caida=qh=qt=rxlen=0; last_tx=0; migoal=goal;
+  snprintf(t,48,"trucocriollo/v1/p/%s",myid); subscribe(t); subscribe(LOBBY);
+  t0=now();
+  while(!paired){
+    rect(0,0,640,360,0x2a1608); text(132,100,6,0xf6e7c1,"BUSCANDO RIVAL");
+    snprintf(t,48,"%d SEGUNDOS",(int)((now()-t0)/1000)); text(250,180,3,0xffdd66,t);
+    button(245,280,150,1,"CANCELAR"); frame();
+    if(readpad()&O){ cortar(); return; }
+  }
+  online=1; pts[0]=pts[1]=0; mano=host?0:1;
+  snprintf(msg,64,"RIVAL ENCONTRADO"); hold(1500);
+  while(pts[0]<goal&&pts[1]<goal){ srand(seed+mano_n++); hand(mano); mano^=1; }
+  snprintf(msg,64,pts[0]>=goal?"GANASTE":"GANO EL RIVAL");
+  close(nfd); nfd=-1; paired=0;
+  ask("VOLVER AL MENU",0,0,0,0);
+  cortar();
 }
 int main(void){
   static const char *info="";
   int mano=0,opt=0,k; u64 sec,ns;
   video_init(); ioPadInit(7); load(); audio_init(); sysUtilRegisterCallback(0,sysevent,NULL);
-  if(setjmp(home)){ info=""; shout[0]=0; extra=0; club=rival=-1; }
+  switch(setjmp(home)){
+    case 0: break;
+    case 1: if(nfd>=0&&paired) publish_to(peer,"X"); cortar(); info=""; shout[0]=0; extra=0; club=rival=-1; break;
+    default: cortar(); info="SE CORTO LA PARTIDA"; shout[0]=0; extra=0; club=rival=-1;
+  }
   for(;;){
     int y=126+opt*29; if(opt==6) y=300;
     blit(menu_bin,1280,720,0,0,640,360);
@@ -578,7 +692,7 @@ int main(void){
     text(410,y+7,2,0xffee00,info);
     button(490,328,144,0,"ELEGIR"); frame(); k=readpad();
     if(k&SQ) music^=1;
-    if(k&TR){ online(); continue; }
+    if(k&TR){ jugar_online(); continue; }
     if(k&UP){ opt=(opt+6)%7; info=""; }
     if(k&DN){ opt=(opt+1)%7; info=""; }
     if(opt==3 && (k&(X|LE|RI))){ goal=goal==30?15:30; info=goal==30?"A 30 PUNTOS":"A 15 PUNTOS"; continue; }
