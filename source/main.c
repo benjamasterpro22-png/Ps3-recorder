@@ -11,6 +11,12 @@
 #include <sysutil/sysutil.h>
 #include <io/pad.h>
 #include <audio/audio.h>
+#include <errno.h>
+#include <sys/time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <net/net.h>
+#include <sysmodule/sysmodule.h>
 
 static gcmContextData *ctx; static u32 *buf[2]; static int W,H,cur,quit;
 static void sysevent(u64 st,u64 p,void *u){ if(st==SYSUTIL_EXIT_GAME) quit=1; }
@@ -482,6 +488,79 @@ static void copa(int *mano){
   if(n==1){ coins+=100; save(); cruce("CAMPEON GANASTE 100 MONEDAS",club,-1,v,0); }
   club=rival=-1;
 }
+/* ---- prueba de conexion online (MQTT en broker.emqx.io) ---- */
+static char reg[8][48]; static int nreg;
+static void verlog(int fin){
+  int i; rect(0,0,640,360,0x2a1608); text(30,20,4,0xf6e7c1,"PRUEBA ONLINE");
+  for(i=0;i<nreg;i++) text(30,70+i*30,2,0xffffff,reg[i]);
+  if(fin) button(490,320,144,1,"VOLVER");
+  frame();
+}
+static void paso(const char *t){
+  if(nreg<8) snprintf(reg[nreg++],48,"%s",t);
+  verlog(0);
+  /* silencio mientras la red bloquea */
+  if(aok) memset((void*)((u64)acfg.audioDataStart),0,16*AUDIO_BLOCK_SAMPLES*2*sizeof(float));
+}
+static int readn(int fd,unsigned char *b,int n){
+  int got=0,r; while(got<n){ r=recv(fd,b+got,n-got,0); if(r<=0) return 0; got+=r; } return 1;
+}
+static int dial(u32 ip,int port){
+  struct sockaddr_in a; struct timeval tv={8,0}; int fd=socket(AF_INET,SOCK_STREAM,0);
+  if(fd<0) return -1;
+  setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv);
+  memset(&a,0,sizeof a); a.sin_family=AF_INET;
+  a.sin_port=port; a.sin_addr.s_addr=ip; /* la PS3 es big endian: ya es orden de red */
+  if(connect(fd,(struct sockaddr*)&a,sizeof a)){ close(fd); return -1; }
+  return fd;
+}
+/* pregunta la IP del servidor al DNS 8.8.8.8 por TCP */
+static u32 resolver(void){
+  static const unsigned char q[34]={0,32,0x12,0x34,1,0,0,1,0,0,0,0,0,0,
+    6,'b','r','o','k','e','r',4,'e','m','q','x',2,'i','o',0,0,1,0,1};
+  unsigned char r[600]; int fd=dial(0x08080808,53),n,p=34,an; u32 ip=0;
+  if(fd<0) return 0;
+  if(send(fd,q,34,0)==34&&readn(fd,r,2)){
+    n=(r[0]<<8|r[1])+2;
+    if(n>14&&n<=600&&readn(fd,r+2,n-2))
+      for(an=r[8]<<8|r[9];an>0&&!ip;an--){
+        int type,len;
+        if(p<n&&(r[p]&0xC0)==0xC0) p+=2; else { while(p<n&&r[p]) p+=r[p]+1; p++; }
+        if(p+10>n) break;
+        type=r[p]<<8|r[p+1]; len=r[p+8]<<8|r[p+9]; p+=10;
+        if(type==1&&len==4&&p+4<=n) ip=(u32)r[p]<<24|r[p+1]<<16|r[p+2]<<8|r[p+3];
+        p+=len; }
+  }
+  close(fd); return ip;
+}
+static int prueba(void){
+  unsigned char b[128]; char id[20],top[40],msg_[64]; int fd,tl; u32 ip; u64 t0;
+  paso("1 ACTIVANDO LA RED");
+  if(netInitialize()<0){ paso("FALLO LA RED DE LA PS3"); return 0; }
+  paso("2 BUSCANDO EL SERVIDOR");
+  if(!(ip=resolver())){ snprintf(msg_,48,"NO SE PUDO BUSCAR  ERROR %d",errno); paso(msg_); return 0; }
+  paso("3 CONECTANDO");
+  if((fd=dial(ip,1883))<0){ snprintf(msg_,48,"NO CONECTA  ERROR %d",errno); paso(msg_); return 0; }
+  snprintf(id,20,"ps3truco%08x",(unsigned)rand());
+  memcpy(b,"\x10\x1c\0\4MQTT\4\2\0\x3c\0\x10",14); memcpy(b+14,id,16);
+  if(send(fd,b,30,0)!=30||!readn(fd,b,4)||b[0]!=0x20||b[3]){ paso("EL SERVIDOR NO ACEPTO"); close(fd); return 0; }
+  paso("4 ENVIANDO UN MENSAJE DE PRUEBA");
+  snprintf(top,40,"trucocriollo/prueba/%08x",(unsigned)rand()); tl=strlen(top);
+  b[0]=0x82; b[1]=5+tl; b[2]=0; b[3]=1; b[4]=0; b[5]=tl; memcpy(b+6,top,tl); b[6+tl]=0;
+  if(send(fd,b,7+tl,0)!=7+tl||!readn(fd,b,5)||b[0]!=0x90){ paso("NO SE PUDO SUSCRIBIR"); close(fd); return 0; }
+  b[0]=0x30; b[1]=6+tl; b[2]=0; b[3]=tl; memcpy(b+4,top,tl); memcpy(b+4+tl,"hola",4);
+  t0=now();
+  if(send(fd,b,8+tl,0)!=8+tl||!readn(fd,b,8+tl)||memcmp(b+4+tl,"hola",4)){ paso("EL MENSAJE NO VOLVIO"); close(fd); return 0; }
+  snprintf(msg_,48,"IDA Y VUELTA %d MS",(int)(now()-t0)); paso(msg_);
+  close(fd); return 1;
+}
+static void online(void){
+  static int loaded;
+  nreg=0;
+  if(!loaded){ sysModuleLoad(SYSMODULE_NET); loaded=1; }
+  paso(prueba()?"FUNCIONA EL ONLINE":"MANDA UNA FOTO DE ESTA PANTALLA");
+  do verlog(1); while(!(readpad()&O));
+}
 int main(void){
   static const char *info="";
   int mano=0,opt=0,k; u64 sec,ns;
@@ -492,12 +571,14 @@ int main(void){
     blit(menu_bin,1280,720,0,0,640,360);
     { char t[24]; snprintf(t,24,"MONEDAS %d",coins); text(320-(int)strlen(t)*4,100,2,0xffdd66,t); }
     button(10,328,144,2,music?"MUSICA SI":"MUSICA NO");
+    button(490,298,144,3,"ONLINE");
     button(245,300,150,-1,"SALIR");
     rect(242,y-3,156,2,0xffee00); rect(242,y+22,156,2,0xffee00);
     rect(242,y-3,2,27,0xffee00); rect(396,y-3,2,27,0xffee00);
     text(410,y+7,2,0xffee00,info);
     button(490,328,144,0,"ELEGIR"); frame(); k=readpad();
     if(k&SQ) music^=1;
+    if(k&TR){ online(); continue; }
     if(k&UP){ opt=(opt+6)%7; info=""; }
     if(k&DN){ opt=(opt+1)%7; info=""; }
     if(opt==3 && (k&(X|LE|RI))){ goal=goal==30?15:30; info=goal==30?"A 30 PUNTOS":"A 15 PUNTOS"; continue; }
