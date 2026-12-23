@@ -288,7 +288,7 @@ static int raise_menu(int ne,int r){
 #ifndef MSG_DONTWAIT
 #define MSG_DONTWAIT 0x80
 #endif
-#define LOBBY "trucocriollo/v1/lobby"
+#define LOBBY "trucocriollo/v2/lobby"
 typedef struct{ char c; int v; } Act;
 static char myid[9],peer[9]; static Act cola[32]; static int qh,qt,rxlen,caida; static u32 seed;
 static u64 last_rx,last_tx;
@@ -298,7 +298,7 @@ static void publish(const char *top,const char *m){
   b[0]=0x30; b[1]=2+tl+ml; b[2]=0; b[3]=tl; memcpy(b+4,top,tl); memcpy(b+4+tl,m,ml);
   if(send(nfd,b,4+tl+ml,0)!=4+tl+ml) caida=1;
 }
-static void publish_to(const char *id,const char *m){ char t[48]; snprintf(t,48,"trucocriollo/v1/p/%s",id); publish(t,m); }
+static void publish_to(const char *id,const char *m){ char t[48]; snprintf(t,48,"trucocriollo/v2/p/%s",id); publish(t,m); }
 static void subscribe(const char *top){
   unsigned char b[80]; int tl=strlen(top);
   b[0]=0x82; b[1]=5+tl; b[2]=0; b[3]=1; b[4]=0; b[5]=tl; memcpy(b+6,top,tl); b[6+tl]=0;
@@ -450,10 +450,13 @@ static int truco(int who,int first){
     stake=lv; owner=o; sing(o,"QUIERO"); return 1;
   }
 }
+/* barajado propio: igual en PS3 y en el celu */
+static u32 mix;
+static u32 mezcla(void){ mix^=mix<<13; mix^=mix>>17; mix^=mix<<5; return mix; }
 static void hand(int mano){
   Card d[40],t; int i,j,k=0,n,*w=tw,guest=online&&!host; turn=mano; known=-1; tw[0]=tw[1]=tw[2]=0;
   for(i=0;i<4;i++) for(j=1;j<=12;j++) if(j!=8&&j!=9){ d[k].n=j; d[k++].s=i; }
-  for(i=39;i;i--){ j=rand()%(i+1); t=d[i]; d[i]=d[j]; d[j]=t; }
+  for(i=39;i;i--){ j=(online?mezcla():(u32)rand())%(i+1); t=d[i]; d[i]=d[j]; d[j]=t; }
   for(i=0;i<3;i++){ me[i]=d[i+(guest?3:0)]; bot[i]=d[i+(guest?0:3)]; um[i]=ub[i]=0; }
   stake=1; owner=-1; sel=0; nm=nb=dm=bh=sang=0; mano_g=mano;
   snprintf(msg,64,mano?"EL RIVAL ES MANO":"SOS MANO");
@@ -655,7 +658,7 @@ static void jugar_online(void){
   snprintf(myid,9,"%08x",(unsigned)(ns^(sec<<12)^rand()));
   if((nfd=conectar())<0){ paso("NO SE PUDO CONECTAR"); do verlog(1); while(!(readpad()&O)); return; }
   paired=caida=qh=qt=rxlen=0; last_tx=0; migoal=goal;
-  snprintf(t,48,"trucocriollo/v1/p/%s",myid); subscribe(t); subscribe(LOBBY);
+  snprintf(t,48,"trucocriollo/v2/p/%s",myid); subscribe(t); subscribe(LOBBY);
   t0=now();
   while(!paired){
     rect(0,0,640,360,0x2a1608); text(132,100,6,0xf6e7c1,"BUSCANDO RIVAL");
@@ -665,7 +668,7 @@ static void jugar_online(void){
   }
   online=1; pts[0]=pts[1]=0; mano=host?0:1;
   snprintf(msg,64,"RIVAL ENCONTRADO"); hold(1500);
-  while(pts[0]<goal&&pts[1]<goal){ srand(seed+mano_n++); hand(mano); mano^=1; }
+  while(pts[0]<goal&&pts[1]<goal){ mix=(seed+mano_n++)*2654435761u+1; if(!mix) mix=1; hand(mano); mano^=1; }
   snprintf(msg,64,pts[0]>=goal?"GANASTE":"GANO EL RIVAL");
   close(nfd); nfd=-1; paired=0;
   ask("VOLVER AL MENU",0,0,0,0);
