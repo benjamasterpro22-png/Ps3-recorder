@@ -10,6 +10,7 @@
 #include <sysutil/video.h>
 #include <sysutil/sysutil.h>
 #include <io/pad.h>
+#include <audio/audio.h>
 
 static gcmContextData *ctx; static u32 *buf[2]; static int W,H,cur,quit;
 static void sysevent(u64 st,u64 p,void *u){ if(st==SYSUTIL_EXIT_GAME) quit=1; }
@@ -24,9 +25,12 @@ static void video_init(void){
   for(i=0;i<2;i++){ buf[i]=rsxMemalign(64,W*H*4); rsxAddressToOffset(buf[i],&off); gcmSetDisplayBuffer(i,off,W*4,W,H); }
   gcmResetFlipStatus();
 }
+static void pump(void);
+static int music=1,coins,owned=1,mazo;
 static void flip(void){
+  pump();
   gcmResetFlipStatus(); gcmSetFlip(ctx,cur); rsxFlushBuffer(ctx); gcmSetWaitFlip(ctx);
-  while(gcmGetFlipStatus()!=0) usleep(200);
+  while(gcmGetFlipStatus()!=0){ pump(); usleep(200); }
   cur^=1;
 }
 /* Dibujo sobre un lienzo virtual de 640x360 (16:9) */
@@ -96,7 +100,40 @@ static void blit(const u32 *src,int sw,int sh,int x,int y,int w,int h){
     if(sy!=last){ for(i=x0;i<x1;i++) line[i-x0]=src[sy*sw+(i-x0)*sw/(x1-x0)]; last=sy; }
     memcpy(buf[cur]+j*W+x0,line,(x1-x0)*4); }
 }
-static void sprite(int x,int y,int w,int h,int idx){ blit(cartas_bin+idx*120*184,120,184,x,y,w,h); }
+#define S_MUSICA 0,500736
+#define S_CARTA 500736,6000
+#define S_REPARTIR 506736,38400
+#define S_MESA 545136,8400
+#define S_PUNTO 553536,6000
+BIN(sonidos_bin,"sonidos.bin") BIN(mazo_m_bin,"mazo_m.bin") BIN(mazo_w_bin,"mazo_w.bin")
+static const struct{ const char *t; int who,off,len; } VZ[]={{"TRUCO",1,559536,11469},{"TRUCO",0,571005,11469},{"ENVIDO",1,582474,9172},{"ENVIDO ESTA PRIMERO",1,582474,9172},{"ENVIDO",0,591646,9172},{"ENVIDO ESTA PRIMERO",0,591646,9172},{"FALTA ENVIDO",1,600818,10400},{"FALTA ENVIDO",0,611218,10400},{"QUIERO",1,621618,16816},{"QUIERO",0,638434,16816},{"SON BUENAS",1,655250,10398},{"SON BUENAS",0,665648,10398},{"QUIERO RETRUCO",1,676046,14470},{"QUIERO RETRUCO",0,690516,14470},{"QUIERO VALE 4",1,704986,15484},{"QUIERO VALE 4",0,720470,15484}};
+typedef struct{ int off,len,pos; } Ch;
+static Ch ch[3]; /* 0 musica, 1 voz, 2 efectos */
+static int aok; static audioPortConfig acfg; static u32 aport; static u64 ablk=1;
+static void play(int c,int off,int len){ ch[c].off=off; ch[c].len=len; ch[c].pos=0; }
+/* mezcla y llena los bloques libres: PCM de 24 kHz a la salida de 48 kHz */
+static void pump(void){
+  const s16 *pcm=(const s16*)sonidos_bin; u64 rd;
+  if(!aok) return;
+  rd=*(u64*)((u64)acfg.readIndex);
+  while(ablk!=rd){
+    float *o=(float*)((u64)acfg.audioDataStart)+ablk*AUDIO_BLOCK_SAMPLES*2; int i,c;
+    for(i=0;i<AUDIO_BLOCK_SAMPLES;i++){ float v=0;
+      for(c=0;c<3;c++){ Ch *h=&ch[c]; float vol=1.0f;
+        if(!c){ if(!music) continue; if(h->pos>=h->len*2) h->pos=0; vol=ch[1].pos<ch[1].len*2?.05f:.2f; }
+        if(h->pos>=h->len*2) continue;
+        v+=pcm[h->off+h->pos/2]*vol/32768.0f; h->pos++; }
+      o[i*2]=o[i*2+1]=v; }
+    ablk=(ablk+1)%16;
+  }
+}
+static void audio_init(void){
+  audioPortParam p; memset(&p,0,sizeof p); p.numChannels=2; p.numBlocks=16;
+  if(audioInit()||audioPortOpen(&p,&aport)||audioGetPortConfig(aport,&acfg)||audioPortStart(aport)) return;
+  play(0,S_MUSICA); aok=1;
+}
+static const u32 *cartas(int m){ return m==1?mazo_m_bin:m==2?mazo_w_bin:cartas_bin; }
+static void sprite(int x,int y,int w,int h,int idx){ blit(cartas(mazo)+idx*120*184,120,184,x,y,w,h); }
 static int idx(Card c){ return c.s*10+(c.n<8?c.n-1:c.n-3); }
 static void button(int x,int y,int w,int ic,const char *s){
   rect(x,y,w,24,0x140a04); rect(x+1,y+1,w-2,21,0x4a2812);
@@ -112,6 +149,7 @@ static void crest(int x,int y,int sz,int k){
 }
 static void table(int pick){
   char t[8]; int i;
+  { static int last; if(pts[0]+pts[1]>last) play(2,S_PUNTO); last=pts[0]+pts[1]; }
   blit(mesa_bin,1280,720,0,0,640,360);
   text(12,16,2,0xf6e7c1,club<0?"VOS":CL[club]); snprintf(t,8,"%d",pts[0]); text(20,36,6,0xf6e7c1,t);
   text(12,86,2,0xf6e7c1,rival<0?"DON CACHO":CL[rival]);
@@ -138,8 +176,9 @@ static void pause_menu(void){
   int k;
   for(;;){
     rect(0,0,640,360,0x140a04); text(260,80,6,0xf6e7c1,"PAUSA");
-    button(230,150,180,0,"SEGUIR"); button(230,185,180,2,"MENU PRINCIPAL"); button(230,220,180,1,"SALIR");
+    button(230,150,180,0,"SEGUIR"); button(230,185,180,2,"MENU PRINCIPAL"); button(230,220,180,1,"SALIR"); button(230,255,180,3,music?"MUSICA SI":"MUSICA NO");
     frame(); k=readpad();
+    if(k&TR) music^=1;
     if(k&(X|ST)) return;
     if(k&SQ) longjmp(home,1);
     if(k&O) exit(0);
@@ -169,6 +208,7 @@ static void say(const char *s){ snprintf(msg,64,"%s",s); hold(1300); }
 /* animacion de una carta de un lugar a otro */
 static void fly(int c,int ax,int ay,int aw,int ah,int bx,int by,int bw,int bhh,int ms){
   u64 t0=now(); int t;
+  if(c!=40) play(2,S_CARTA);
   do{ t=(int)(now()-t0); if(t>ms) t=ms; table(0);
     sprite(ax+(bx-ax)*t/ms,ay+(by-ay)*t/ms,aw+(bw-aw)*t/ms,ah+(bhh-ah)*t/ms,c); frame();
   }while(t<ms);
@@ -221,7 +261,9 @@ static float probE(void){
   return wins/300.0f;
 }
 static int luck(int pct){ return rand()%100<pct; }
-static void call(int who,const char *t){ snprintf(shout,32,"%s",t); shouty=who?90:170; }
+static void call(int who,const char *t){ snprintf(shout,32,"%s",t); shouty=who?90:170;
+  int i; for(i=0;i<(int)(sizeof VZ/sizeof *VZ);i++) if(VZ[i].who==who&&!strcmp(t,VZ[i].t)) play(1,VZ[i].off,VZ[i].len);
+  if(strstr(t,"TRUCO")||strstr(t,"VALE")) play(2,S_MESA); }
 static void sing(int who,const char *t){ call(who,t); hold(1500); shout[0]=0; }
 static int over(void){
   if(pts[0]>goal) pts[0]=goal; if(pts[1]>goal) pts[1]=goal;
@@ -298,6 +340,7 @@ static void hand(int mano){
   for(i=0;i<3;i++){ me[i]=d[i]; bot[i]=d[i+3]; um[i]=ub[i]=0; }
   stake=1; owner=-1; sel=0; nm=nb=dm=bh=sang=0; mano_g=mano;
   snprintf(msg,64,mano?"EL RIVAL ES MANO":"SOS MANO");
+  play(2,S_REPARTIR);
   for(i=0;i<6;i++){
     if(!((i+mano)&1)){ fly(40,456,164,34,50,204+dm*80,244,72,111,180); dm++; }
     else { fly(40,456,164,34,50,316+bh*14,18,30,46,180); bh++; }
@@ -357,6 +400,38 @@ static void valores(void){
     button(490,328,144,1,"VOLVER"); frame();
   }while(!(readpad()&O));
 }
+#define SAVE "/dev_hdd0/game/TRUC00001/USRDIR/truco.sav"
+static void load(void){
+  int v[3]; FILE *f=fopen(SAVE,"rb"); if(!f) return;
+  if(fread(v,4,3,f)==3&&v[2]>=0&&v[2]<3){ coins=v[0]; owned=v[1]|1; mazo=owned>>v[2]&1?v[2]:0; }
+  fclose(f);
+}
+static void save(void){
+  int v[3]={coins,owned,mazo}; FILE *f=fopen(SAVE,"wb"); if(f){ fwrite(v,4,3,f); fclose(f); }
+}
+static void tienda(void){
+  static const char *N[3]={"MAZO ARGENTO","ARGENTO MEMES","CAMPEON DEL MUNDO"}; static const int P[3]={0,200,400};
+  int c=mazo,i,k; char t[32]; const char *info="";
+  for(;;){
+    rect(0,0,640,360,0x2a1608); text(12,10,4,0xf6e7c1,"TIENDA");
+    snprintf(t,32,"MONEDAS %d",coins); text(470,14,3,0xffdd66,t);
+    for(i=0;i<3;i++){ int x=30+i*205;
+      if(i==c) rect(x-8,62,188,190,0x8a5a20);
+      blit(cartas(i),120,184,x,80,56,86); blit(cartas(i)+29*120*184,120,184,x+58,80,56,86); blit(cartas(i)+18*120*184,120,184,x+116,80,56,86);
+      text(x+86-(int)strlen(N[i])*4,184,2,0xffffff,N[i]);
+      if(owned>>i&1) snprintf(t,32,mazo==i?"EN USO":"TUYO"); else snprintf(t,32,"%d MONEDAS",P[i]);
+      text(x+86-(int)strlen(t)*4,215,2,0xffdd66,t); }
+    text(320-(int)strlen(info)*6,275,3,0xff8866,info);
+    button(330,320,144,0,owned>>c&1?"USAR":"COMPRAR"); button(490,320,144,1,"VOLVER");
+    frame(); k=readpad();
+    if(k&LE){ c=(c+2)%3; info=""; }
+    if(k&RI){ c=(c+1)%3; info=""; }
+    if(k&O) return;
+    if(k&X){
+      if(!(owned>>c&1)){ if(coins<P[c]){ info="NO TE ALCANZA"; continue; } coins-=P[c]; owned|=1<<c; play(2,S_PUNTO); }
+      mazo=c; save(); }
+  }
+}
 static void partida(int *mano){
   pts[0]=pts[1]=0;
   while(pts[0]<goal&&pts[1]<goal){ hand(*mano); *mano^=1; }
@@ -404,22 +479,25 @@ static void copa(int *mano){
     for(i=j=0;i<n;i+=2) v[j++]=v[i]==club||v[i+1]==club?club:v[i+rand()%2];
     n=j;
   }
-  if(n==1) cruce("CAMPEON",club,-1,v,0);
+  if(n==1){ coins+=100; save(); cruce("CAMPEON GANASTE 100 MONEDAS",club,-1,v,0); }
   club=rival=-1;
 }
 int main(void){
   static const char *info="";
   int mano=0,opt=0,k; u64 sec,ns;
-  video_init(); ioPadInit(7); sysUtilRegisterCallback(0,sysevent,NULL);
+  video_init(); ioPadInit(7); load(); audio_init(); sysUtilRegisterCallback(0,sysevent,NULL);
   if(setjmp(home)){ info=""; shout[0]=0; extra=0; club=rival=-1; }
   for(;;){
     int y=126+opt*29; if(opt==6) y=300;
     blit(menu_bin,1280,720,0,0,640,360);
+    { char t[24]; snprintf(t,24,"MONEDAS %d",coins); text(320-(int)strlen(t)*4,100,2,0xffdd66,t); }
+    button(10,328,144,2,music?"MUSICA SI":"MUSICA NO");
     button(245,300,150,-1,"SALIR");
     rect(242,y-3,156,2,0xffee00); rect(242,y+22,156,2,0xffee00);
     rect(242,y-3,2,27,0xffee00); rect(396,y-3,2,27,0xffee00);
     text(410,y+7,2,0xffee00,info);
     button(490,328,144,0,"ELEGIR"); frame(); k=readpad();
+    if(k&SQ) music^=1;
     if(k&UP){ opt=(opt+6)%7; info=""; }
     if(k&DN){ opt=(opt+1)%7; info=""; }
     if(opt==3 && (k&(X|LE|RI))){ goal=goal==30?15:30; info=goal==30?"A 30 PUNTOS":"A 15 PUNTOS"; continue; }
@@ -431,6 +509,6 @@ int main(void){
     else if(opt==4) info="START PAUSA";
     else if(opt==5) valores();
     else if(opt==6) exit(0);
-    else info="PROXIMAMENTE";
+    else tienda();
   }
 }
