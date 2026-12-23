@@ -68,6 +68,8 @@ static int readpad(void){
 typedef struct {int n,s;} Card;
 static Card me[3],bot[3],tm[3],tb[3]; static int um[3],ub[3],sel,pts[2],goal=30,stake,owner,nm,nb,dm,bh,sang,mano_g;
 static jmp_buf home;
+static int known,turn,tw[3],club=-1,rival=-1;
+static const char *CL[30]={"ARGENTINOS JRS","ATL TUCUMAN","BANFIELD","BARRACAS CENTRAL","BELGRANO","BOCA JUNIORS","CENTRAL CORDOBA","DEF Y JUSTICIA","DEP MADRYN","ESTUDIANTES LP","GIMNASIA LP","GIMNASIA MZA","GODOY CRUZ","HURACAN","INDEP RIVADAVIA","INDEPENDIENTE","INSTITUTO","LANUS","NEWELLS","PLATENSE","RACING","RIESTRA","RIVER PLATE","ROSARIO CENTRAL","SAN LORENZO","SARMIENTO","TALLERES","TIGRE","UNION","VELEZ"};
 static char shout[32]; static int shouty; static const char *extra;
 static char msg[64];
 
@@ -101,11 +103,19 @@ static void button(int x,int y,int w,int ic,const char *s){
   if(ic>=0) icon(x+4,y+3,ic);
   text(x+(ic>=0?27:(w-(int)strlen(s)*8)/2),y+7,2,0xf6e7c1,s);
 }
+BIN(escudos_bin,"escudos.bin")
+static void crest(int x,int y,int sz,int k){
+  int x0=x*W/640,x1=(x+sz)*W/640,y0=y*H/360,y1=(y+sz)*H/360,i,j;
+  for(j=y0;j<y1;j++) for(i=x0;i<x1;i++){
+    u32 c=escudos_bin[k*4096+(j-y0)*64/(y1-y0)*64+(i-x0)*64/(x1-x0)];
+    if(c>>24) buf[cur][j*W+i]=c&0xffffff; }
+}
 static void table(int pick){
   char t[8]; int i;
   blit(mesa_bin,1280,720,0,0,640,360);
-  text(20,14,3,0xf6e7c1,"VOS"); snprintf(t,8,"%d",pts[0]); text(20,36,6,0xf6e7c1,t);
-  text(16,84,3,0xf6e7c1,"DON CACHO"); snprintf(t,8,"%d",pts[1]); text(20,106,6,0xf6e7c1,t);
+  text(12,16,2,0xf6e7c1,club<0?"VOS":CL[club]); snprintf(t,8,"%d",pts[0]); text(20,36,6,0xf6e7c1,t);
+  text(12,86,2,0xf6e7c1,rival<0?"DON CACHO":CL[rival]);
+  if(rival>=0){ rect(258,6,58,58,0x3a2010); crest(261,9,52,rival); rect(312,2,144,18,0x3a2010); text(316,6,2,0xf6e7c1,CL[rival]); } snprintf(t,8,"%d",pts[1]); text(20,106,6,0xf6e7c1,t);
   snprintf(t,8,"A %d",goal); text(20,138,1,0xffee88,t);
   for(i=0;i<bh;i++) sprite(316+i*14,18,30,46,40);
   for(i=0;i<3;i++){
@@ -163,6 +173,54 @@ static void fly(int c,int ax,int ay,int aw,int ah,int bx,int by,int bw,int bhh,i
     sprite(ax+(bx-ax)*t/ms,ay+(by-ay)*t/ms,aw+(bw-aw)*t/ms,ah+(bhh-ah)*t/ms,c); frame();
   }while(t<ms);
 }
+/* quien gana la mano tras la baza n (-1: sigue) */
+static int decide(const int *w,int n,int mano){
+  if(n==1){ if(w[0]==2) return w[1]==2?-1:w[1]; if(w[1]==2||w[1]==w[0]) return w[0]; }
+  if(n==2) return w[2]!=2?w[2]:w[0]!=2?w[0]:mano;
+  return -1;
+}
+/* juega la mano hasta el final: 1 si gana el rival */
+static int solve(int *a,int *b,int *w,int n,int t,int lead){
+  int i,*hh=t?b:a;
+  for(i=0;i<3;i++){ int c=hh[i],r; if(!c) continue; hh[i]=0;
+    if(!lead) r=solve(a,b,w,n,!t,c);
+    else { int mv=t?lead:c,bv=t?c:lead,g; w[n]=mv>bv?0:bv>mv?1:2; g=decide(w,n,mano_g);
+      r=g>=0?g:solve(a,b,w,n+1,w[n]==2?mano_g:w[n],0); }
+    hh[i]=c; if(r==t) return r; }
+  return !t;
+}
+/* mano que podrias tener, segun lo que el rival vio (no mira tus cartas) */
+static void world(Card *g){
+  Card u[40],x; int i,j,k=0,m,tries=0;
+  for(i=0;i<4;i++) for(j=1;j<=12;j++){
+    int seen=j==8||j==9;
+    for(m=0;m<3;m++) if((bot[m].s==i&&bot[m].n==j)||(m<nm&&tm[m].s==i&&tm[m].n==j)) seen=1;
+    if(!seen){ u[k].n=j; u[k++].s=i; } }
+  for(m=0;m<nm;m++) g[m]=tm[m];
+  do for(i=0;i<3-nm;i++){ j=i+rand()%(k-i); x=u[i]; u[i]=u[j]; u[j]=x; g[nm+i]=u[i]; }
+  while(known>=0&&envido(g)!=known&&++tries<60);
+}
+/* chance de ganar la mano; c>=0: tirando esa carta */
+static float prob(int c){
+  int it,i,wins=0,n=nm<nb?nm:nb,lead=nm>n?val(tm[n]):nb>n?val(tb[n]):0;
+  for(it=0;it<300;it++){
+    int a[3]={0,0,0},b[3],w[3],r; Card g[3]; world(g);
+    for(i=nm;i<3;i++) a[i-nm]=val(g[i]);
+    for(i=0;i<3;i++){ b[i]=ub[i]||i==c?0:val(bot[i]); w[i]=tw[i]; }
+    if(c<0) r=solve(a,b,w,n,turn,lead);
+    else if(!lead) r=solve(a,b,w,n,0,val(bot[c]));
+    else { int v=val(bot[c]),d; w[n]=lead>v?0:v>lead?1:2; d=decide(w,n,mano_g);
+      r=d>=0?d:solve(a,b,w,n+1,w[n]==2?mano_g:w[n],0); }
+    wins+=r;
+  }
+  return wins/300.0f;
+}
+static float probE(void){
+  int it,wins=0,mine=envido(bot);
+  for(it=0;it<300;it++){ Card g[3]; int x; world(g); x=envido(g); wins+=!(x>mine||(x==mine&&mano_g==0)); }
+  return wins/300.0f;
+}
+static int luck(int pct){ return rand()%100<pct; }
 static void call(int who,const char *t){ snprintf(shout,32,"%s",t); shouty=who?90:170; }
 static void sing(int who,const char *t){ call(who,t); hold(1500); shout[0]=0; }
 static int over(void){
@@ -191,9 +249,9 @@ static void duel(int who,int k){
       extra=0;
       a=x==0?0:x==1?-1:x==4?1:x;
     } else {
-      int bb=envido(bot); hold(1400);
-      if(bb>=31&&k<3&&rand()%2) a=r?3:2;
-      else if(bb<(k==3?31:sum<=2?25:sum<=3?27:29)&&rand()%12) a=-1;
+      float p=probE(); hold(1400);
+      if(k<3&&p>.85f&&luck(60)) a=r||(p>.93f&&luck(50))?3:2;
+      else if(!(p>(k==3?.7f:sum>2?.6f:.45f)||luck(6)||pts[0]+prev>=goal)) a=-1;
     }
     shout[0]=0;
     if(a<0){ pts[who]+=prev; sing(o,"NO QUIERO"); return; }
@@ -203,10 +261,11 @@ static void duel(int who,int k){
   { int a=envido(me),b=envido(bot),g=a>b||(a==b&&mano_g==0)?0:1;
     int first=mano_g?b:a,second=mano_g?a:b; char t[32];
     int resto=goal==30&&pts[0]<15&&pts[1]<15?goal-pts[g]:goal-(pts[0]>pts[1]?pts[0]:pts[1]);
+    known=!mano_g||a>b?a:-1;
     snprintf(t,32,"TENGO %d",first); sing(mano_g,t);
     snprintf(t,32,second>first?"%d SON MEJORES":"SON BUENAS",second); sing(!mano_g,t);
     pts[g]+=k==3?resto:sum;
-    snprintf(msg,64,g?"ENVIDO DE CACHO":"ENVIDO TUYO"); }
+    snprintf(msg,64,g?"ENVIDO DEL RIVAL":"ENVIDO TUYO"); }
 }
 static const char *TN[5]={"","","TRUCO","QUIERO RETRUCO","QUIERO VALE 4"};
 /* devuelve 0 si la mano termina */
@@ -222,23 +281,23 @@ static int truco(int who,int first){
       if(r==3){ stake=lv; who=0; continue; }
       stake=lv; owner=0; sing(0,"QUIERO"); return 1;
     } else {
-      int i,best=0; hold(1400);
-      for(i=0;i<3;i++) if(!ub[i]&&val(bot[i])>best) best=val(bot[i]);
+      float p; hold(1400);
       if(env&&none(ub)&&envido(bot)>=27){ sing(1,"ENVIDO ESTA PRIMERO"); duel(1,1); if(over()) return 0; continue; }
-      if(lv<4&&best>=12&&rand()%2){ stake=lv; who=1; continue; }
+      p=prob(-1);
+      if(lv<4&&((p>.78f&&luck(75))||(p<.2f&&luck(7)))){ stake=lv; who=1; continue; }
       shout[0]=0;
-      if(best>=9||rand()%5==0){ stake=lv; owner=1; sing(1,"QUIERO"); return 1; }
+      if(pts[0]+stake>=goal||p>.34f+rand()%12/100.f||luck(5)){ stake=lv; owner=1; sing(1,"QUIERO"); return 1; }
       sing(1,"NO QUIERO"); pts[0]+=stake; return 0;
     }
   }
 }
 static void hand(int mano){
-  Card d[40],t; int i,j,k=0,turn=mano,n,w[3];
+  Card d[40],t; int i,j,k=0,n,*w=tw; turn=mano; known=-1; tw[0]=tw[1]=tw[2]=0;
   for(i=0;i<4;i++) for(j=1;j<=12;j++) if(j!=8&&j!=9){ d[k].n=j; d[k++].s=i; }
   for(i=39;i;i--){ j=rand()%(i+1); t=d[i]; d[i]=d[j]; d[j]=t; }
   for(i=0;i<3;i++){ me[i]=d[i]; bot[i]=d[i+3]; um[i]=ub[i]=0; }
   stake=1; owner=-1; sel=0; nm=nb=dm=bh=sang=0; mano_g=mano;
-  snprintf(msg,64,mano?"CACHO ES MANO":"SOS MANO");
+  snprintf(msg,64,mano?"EL RIVAL ES MANO":"SOS MANO");
   for(i=0;i<6;i++){
     if(!((i+mano)&1)){ fly(40,456,164,34,50,204+dm*80,244,72,111,180); dm++; }
     else { fly(40,456,164,34,50,316+bh*14,18,30,46,180); bh++; }
@@ -261,27 +320,26 @@ static void hand(int mano){
         fly(idx(me[p]),204+p*80,234,72,111,208+n*95,122,54,84,300);
         tm[nm++]=me[p];
       } else {
-        int need=p>=0?val(me[p]):0,low=-1,beat=-1,high=0;
-        if(!n&&!sang&&stake==1){ int b=envido(bot);
-          if(b>=27||rand()%9==0){ duel(1,b>=31?2:1); if(over()) return; } }
-        for(i=0;i<3;i++) if(!ub[i]){
-          if(val(bot[i])>=10) high=1;
-          if(low<0||val(bot[i])<val(bot[low])) low=i;
-          if(val(bot[i])>need&&(beat<0||val(bot[i])<val(bot[beat]))) beat=i; }
-        if(owner!=0&&stake<4&&high&&rand()%3==0&&!truco(1,!n)) return;
+        float best=-9;
+        if(!n&&!sang&&stake==1){ float e=probE();
+          if((e>.62f&&!(e>.9f&&luck(25)))||luck(9)){
+            duel(1,pts[0]>=goal-3&&e>.5f?3:e>.88f&&luck(50)?2:1); if(over()) return; } }
+        if(owner!=0&&stake<4&&pts[1]+stake<goal){ float pr=prob(-1);
+          if(((pr>.72f&&!(!n&&pr>.9f&&luck(40)))||(pr<.35f&&luck(n?15:6)))&&!truco(1,!n)) return; }
         if(over()) return;
-        q=beat>=0?beat:low; hold(600); ub[q]=1; bh--;
+        /* elige la carta con mas chances; a igualdad guarda la mas fuerte */
+        for(i=0;i<3;i++) if(!ub[i]){ float v=prob(i)-val(bot[i])*.003f; if(v>best){ best=v; q=i; } }
+        hold(600); ub[q]=1; bh--;
         fly(idx(bot[q]),316+bh*14,18,30,46,180+n*95,78,54,84,350);
         tb[nb++]=bot[q];
       }
     }
     i=val(me[p]); j=val(bot[q]); w[n]=i>j?0:j>i?1:2;
-    say(w[n]==0?"GANASTE LA BAZA":w[n]==1?"BAZA DE CACHO":"PARDA");
+    say(w[n]==0?"GANASTE LA BAZA":w[n]==1?"BAZA DEL RIVAL":"PARDA");
     turn=w[n]==2?mano:w[n];
     { int g=-1;
-      if(n==1){ if(w[0]==2) g=w[1]==2?-1:w[1]; else if(w[1]==2||w[1]==w[0]) g=w[0]; }
-      if(n==2) g=w[2]!=2?w[2]:w[0]!=2?w[0]:mano;
-      if(g>=0){ pts[g]+=stake; over(); say(g?"MANO PARA CACHO":"GANASTE LA MANO"); return; } }
+      g=decide(w,n,mano);
+      if(g>=0){ pts[g]+=stake; over(); say(g?"MANO DEL RIVAL":"GANASTE LA MANO"); return; } }
   }
 }
 static void valores(void){
@@ -299,11 +357,61 @@ static void valores(void){
     button(490,328,144,1,"VOLVER"); frame();
   }while(!(readpad()&O));
 }
+static void partida(int *mano){
+  pts[0]=pts[1]=0;
+  while(pts[0]<goal&&pts[1]<goal){ hand(*mano); *mano^=1; }
+}
+static int elegir_club(void){
+  int c=0,i,k;
+  for(;;){
+    rect(0,0,640,360,0x2a1608); text(12,8,3,0xf6e7c1,"ELEGI TU CLUB"); text(330,8,3,0xffee88,CL[c]);
+    for(i=0;i<30;i++){ int x=2+i%6*106,y=30+i/6*59;
+      if(i==c) rect(x,y,104,57,0x8a5a20);
+      crest(x+32,y+2,40,i); text(x+52-(int)strlen(CL[i])*2,y+46,1,0xffffff,CL[i]); }
+    button(330,330,144,0,"ELEGIR"); button(490,330,144,1,"VOLVER"); frame(); k=readpad();
+    if(k&LE) c=(c+29)%30; if(k&RI) c=(c+1)%30; if(k&UP) c=(c+24)%30; if(k&DN) c=(c+6)%30;
+    if(k&X) return c; if(k&O) return -1;
+  }
+}
+/* pantalla de cruces: 1 = seguir, 0 = salir */
+static int cruce(const char *title,int a,int b,const int *v,int n){
+  int i,k;
+  for(;;){
+    blit(menu_bin,1280,720,0,0,640,360); rect(16,30,608,270,0x2a1608);
+    text(320-(int)strlen(title)*8,45,4,0xffee88,title);
+    crest(b<0?272:130,85,96,a); text((b<0?320:178)-(int)strlen(CL[a])*4,190,2,0xffffff,CL[a]);
+    if(b>=0){ text(300,120,6,0xf6e7c1,"VS"); crest(414,85,96,b); text(462-(int)strlen(CL[b])*4,190,2,0xffffff,CL[b]); }
+    for(i=0;i<n;i++) crest(320-n*19+i*38+(i/2*2-n/2+1),250,32,v[i]);
+    button(330,320,144,0,"SEGUIR"); button(490,320,144,1,"SALIR"); frame(); k=readpad();
+    if(k&X) return 1; if(k&O) return 0;
+  }
+}
+static void copa(int *mano){
+  static const char *F[4]={"OCTAVOS DE FINAL","CUARTOS DE FINAL","SEMIFINAL","FINAL"};
+  int all[30],v[16],n=16,i,j,t,fase;
+  if((club=elegir_club())<0) return;
+  for(i=0;i<30;i++) all[i]=i;
+  all[club]=all[0]; all[0]=club;
+  for(i=29;i>1;i--){ j=1+rand()%i; t=all[i]; all[i]=all[j]; all[j]=t; }
+  for(i=0;i<16;i++) v[i]=all[i];
+  for(i=15;i;i--){ j=rand()%(i+1); t=v[i]; v[i]=v[j]; v[j]=t; }
+  for(fase=0;n>1;fase++){
+    for(i=0;v[i]!=club;i++);
+    rival=v[i^1];
+    if(!cruce(F[fase],club,rival,v,n)) break;
+    partida(mano);
+    if(pts[0]<goal){ cruce("QUEDASTE ELIMINADO",club,-1,v,0); break; }
+    for(i=j=0;i<n;i+=2) v[j++]=v[i]==club||v[i+1]==club?club:v[i+rand()%2];
+    n=j;
+  }
+  if(n==1) cruce("CAMPEON",club,-1,v,0);
+  club=rival=-1;
+}
 int main(void){
   static const char *info="";
   int mano=0,opt=0,k; u64 sec,ns;
   video_init(); ioPadInit(7); sysUtilRegisterCallback(0,sysevent,NULL);
-  if(setjmp(home)){ info=""; shout[0]=0; extra=0; }
+  if(setjmp(home)){ info=""; shout[0]=0; extra=0; club=rival=-1; }
   for(;;){
     int y=126+opt*29; if(opt==6) y=300;
     blit(menu_bin,1280,720,0,0,640,360);
@@ -317,10 +425,10 @@ int main(void){
     if(opt==3 && (k&(X|LE|RI))){ goal=goal==30?15:30; info=goal==30?"A 30 PUNTOS":"A 15 PUNTOS"; continue; }
     if(!(k&X)) continue;
     if(opt==0){
-      sysGetCurrentTime(&sec,&ns); srand(sec^ns); pts[0]=pts[1]=0;
-      while(pts[0]<goal&&pts[1]<goal){ hand(mano); mano^=1; }
-      snprintf(msg,64,pts[0]>=goal?"GANASTE":"GANO DON CACHO"); ask("VOLVER AL MENU",0,0,0,0);
-    } else if(opt==4) info="START PAUSA";
+      sysGetCurrentTime(&sec,&ns); srand(sec^ns); partida(&mano);
+      snprintf(msg,64,pts[0]>=goal?"GANASTE":"GANO EL RIVAL"); ask("VOLVER AL MENU",0,0,0,0);
+    } else if(opt==1){ u64 a,c; sysGetCurrentTime(&a,&c); srand(a^c); copa(&mano); }
+    else if(opt==4) info="START PAUSA";
     else if(opt==5) valores();
     else if(opt==6) exit(0);
     else info="PROXIMAMENTE";
