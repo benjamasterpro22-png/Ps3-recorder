@@ -50,15 +50,16 @@ static void icon(int x,int y,int t){
     if(t==2){ rect(x+3+i,y+3,2,2,0xff88cc); rect(x+3+i,y+14,2,2,0xff88cc); rect(x+3,y+3+i,2,2,0xff88cc); rect(x+14,y+3+i,2,2,0xff88cc); }
     if(t==3){ rect(x+3+i,y+13,2,2,0x55dd99); rect(x+3+i/2,y+13-i,2,2,0x55dd99); rect(x+14-i/2,y+13-i,2,2,0x55dd99); }
   }
+  if(t==4) text(x+2,y+4,2,0xffffff,"R1");
   if(t==1) for(i=-6;i<=6;i++){ int j=i<0?-i:i, e=j<3?6:j<5?5:j<6?3:1;
     rect(x+8+i,y+9-e,2,2,0xff5555); rect(x+8+i,y+9+e,2,2,0xff5555); }
 }
-enum {X=1,O=2,SQ=4,TR=8,LE=16,RI=32,UP=64,DN=128,ST=256};
+enum {X=1,O=2,SQ=4,TR=8,LE=16,RI=32,UP=64,DN=128,ST=256,R1B=512};
 static int readpad(void){
   static int old; padInfo in; padData d; static int held; int now,hit;
   ioPadGetInfo(&in); if(!in.status[0]) return 0;
   ioPadGetData(0,&d); if(d.len){
-    held=(d.BTN_START?ST:0)|(d.BTN_CROSS?X:0)|(d.BTN_CIRCLE?O:0)|(d.BTN_SQUARE?SQ:0)|(d.BTN_TRIANGLE?TR:0)
+    held=(d.BTN_R1?R1B:0)|(d.BTN_START?ST:0)|(d.BTN_CROSS?X:0)|(d.BTN_CIRCLE?O:0)|(d.BTN_SQUARE?SQ:0)|(d.BTN_TRIANGLE?TR:0)
       |(d.BTN_LEFT||d.ANA_L_H<60?LE:0)|(d.BTN_RIGHT||d.ANA_L_H>195?RI:0)
       |(d.BTN_UP||d.ANA_L_V<60?UP:0)|(d.BTN_DOWN||d.ANA_L_V>195?DN:0); }
   now=held; hit=now&~old; old=now; return hit;
@@ -67,6 +68,7 @@ static int readpad(void){
 typedef struct {int n,s;} Card;
 static Card me[3],bot[3],tm[3],tb[3]; static int um[3],ub[3],sel,pts[2],goal=30,stake,owner,nm,nb,dm,bh,sang,mano_g;
 static jmp_buf home;
+static char shout[32]; static int shouty; static const char *extra;
 static char msg[64];
 
 static int val(Card c){
@@ -115,6 +117,9 @@ static void table(int pick){
     if(pick&&sel==i) rect(x-3,y-3,78,117,0xffee00);
     sprite(x,y,72,111,idx(me[i]));
   }
+  if(shout[0]){ int w=(int)strlen(shout)*28+30,x=320-w/2;
+    rect(x-4,shouty-4,w+8,63,0x3a1c08); rect(x,shouty,w,55,0xf6e7c1);
+    text(x+18,shouty+10,7,0x3a1c08,shout); }
   text(10,286,2,0xf6e7c1,msg);
   text(556,8,2,0xf6e7c1,"START PAUSA");
 }
@@ -136,8 +141,10 @@ static int ask(const char *a,const char *b,const char *c,const char *d,int pick)
   for(;;){
     table(pick);
     for(i=0,y=214;i<4;i++) if(l[i]){ button(490,y,144,i,l[i]); y+=28; }
+    if(extra) button(490,y,144,4,extra);
     frame(); k=readpad();
     if(k&ST) pause_menu();
+    if(extra&&(k&R1B)) return 4;
     if(pick && (k&(LE|RI))){ int step=k&LE?2:1; do sel=(sel+step)%3; while(um[sel]); }
     for(i=0;i<4;i++) if(l[i] && (k&(1<<i))) return i;
   }
@@ -156,6 +163,8 @@ static void fly(int c,int ax,int ay,int aw,int ah,int bx,int by,int bw,int bhh,i
     sprite(ax+(bx-ax)*t/ms,ay+(by-ay)*t/ms,aw+(bw-aw)*t/ms,ah+(bhh-ah)*t/ms,c); frame();
   }while(t<ms);
 }
+static void call(int who,const char *t){ snprintf(shout,32,"%s",t); shouty=who?90:170; }
+static void sing(int who,const char *t){ call(who,t); hold(1500); shout[0]=0; }
 static int over(void){
   if(pts[0]>goal) pts[0]=goal; if(pts[1]>goal) pts[1]=goal;
   return pts[0]==goal||pts[1]==goal;
@@ -174,45 +183,52 @@ static void duel(int who,int k){
     int prev=sum?sum:1,o=!who,a=0;
     if(k==1){ sum+=2; ne++; }
     if(k==2){ sum+=3; r=1; }
-    snprintf(msg,64,"%s %s",who?"CACHO":"VOS",N[k]);
+    call(who,N[k]);
     if(o==0){
-      for(;;){ int x=ask("QUIERO","NO QUIERO",k<3?"SUBIR":0,0,0);
-        if(x==0){ a=0; break; }
-        if(x==1){ a=-1; break; }
-        a=raise_menu(ne,r); if(a) break; }
+      int more=k<3,x;
+      extra=more&&!r&&ne<2?"ENVIDO":0;
+      x=ask("QUIERO","NO QUIERO",more&&!r?"REAL ENVIDO":0,more?"FALTA ENVIDO":0,0);
+      extra=0;
+      a=x==0?0:x==1?-1:x==4?1:x;
     } else {
-      int b=envido(bot); hold(1000);
-      if(b>=31&&k<3&&rand()%2) a=r?3:2;
-      else if(b<(k==3?31:sum<=2?25:sum<=3?27:29)&&rand()%12) a=-1;
+      int bb=envido(bot); hold(1400);
+      if(bb>=31&&k<3&&rand()%2) a=r?3:2;
+      else if(bb<(k==3?31:sum<=2?25:sum<=3?27:29)&&rand()%12) a=-1;
     }
-    if(a<0){ pts[who]+=prev; say(o?"CACHO NO QUIERE":"NO QUERIDO"); return; }
-    if(!a) break;
+    shout[0]=0;
+    if(a<0){ pts[who]+=prev; sing(o,"NO QUIERO"); return; }
+    if(!a){ sing(o,"QUIERO"); break; }
     k=a; who=o;
   }
   { int a=envido(me),b=envido(bot),g=a>b||(a==b&&mano_g==0)?0:1;
+    int first=mano_g?b:a,second=mano_g?a:b; char t[32];
     int resto=goal==30&&pts[0]<15&&pts[1]<15?goal-pts[g]:goal-(pts[0]>pts[1]?pts[0]:pts[1]);
+    snprintf(t,32,"TENGO %d",first); sing(mano_g,t);
+    snprintf(t,32,second>first?"%d SON MEJORES":"SON BUENAS",second); sing(!mano_g,t);
     pts[g]+=k==3?resto:sum;
-    snprintf(msg,64,"VOS %d  CACHO %d",a,b); hold(3000); }
+    snprintf(msg,64,g?"ENVIDO DE CACHO":"ENVIDO TUYO"); }
 }
 static const char *TN[5]={"","","TRUCO","QUIERO RETRUCO","QUIERO VALE 4"};
 /* devuelve 0 si la mano termina */
 static int truco(int who,int first){
   for(;;){
     int lv=stake+1,env=first&&!sang&&stake==1;
-    snprintf(msg,64,"%s %s",who?"CACHO":"VOS",TN[lv]);
+    call(who,TN[lv]);
     if(who){
       int r=ask("QUIERO","NO QUIERO",env&&none(um)?"ENVIDO PRIMERO":0,lv<4?TN[lv+1]:0,0);
-      if(r==2){ int k=raise_menu(0,0); if(k){ duel(0,k); if(over()) return 0; } continue; }
-      if(r==1){ pts[1]+=stake; return 0; }
+      shout[0]=0;
+      if(r==2){ int k=raise_menu(0,0); if(k){ sing(0,"ENVIDO ESTA PRIMERO"); duel(0,k); if(over()) return 0; } continue; }
+      if(r==1){ sing(0,"NO QUIERO"); pts[1]+=stake; return 0; }
       if(r==3){ stake=lv; who=0; continue; }
-      stake=lv; owner=0; return 1;
+      stake=lv; owner=0; sing(0,"QUIERO"); return 1;
     } else {
-      int i,best=0; hold(1000);
+      int i,best=0; hold(1400);
       for(i=0;i<3;i++) if(!ub[i]&&val(bot[i])>best) best=val(bot[i]);
-      if(env&&none(ub)&&envido(bot)>=27){ say("ENVIDO ESTA PRIMERO"); duel(1,1); if(over()) return 0; continue; }
+      if(env&&none(ub)&&envido(bot)>=27){ sing(1,"ENVIDO ESTA PRIMERO"); duel(1,1); if(over()) return 0; continue; }
       if(lv<4&&best>=12&&rand()%2){ stake=lv; who=1; continue; }
-      if(best>=9||rand()%5==0){ stake=lv; owner=1; say("CACHO QUIERE"); return 1; }
-      say("CACHO NO QUIERE"); pts[0]+=stake; return 0;
+      shout[0]=0;
+      if(best>=9||rand()%5==0){ stake=lv; owner=1; sing(1,"QUIERO"); return 1; }
+      sing(1,"NO QUIERO"); pts[0]+=stake; return 0;
     }
   }
 }
@@ -237,7 +253,7 @@ static void hand(int mano){
           while(um[sel]) sel=(sel+1)%3;
           r=ask("TIRAR CARTA","IRSE AL MAZO",env?"ENVIDO":0,can?TN[stake+1]:0,1);
           if(r==0) break;
-          if(r==1){ pts[1]+=stake; say("TE FUISTE AL MAZO"); return; }
+          if(r==1){ pts[1]+=stake; sing(0,"ME VOY AL MAZO"); return; }
           if(r==2){ int e=raise_menu(0,0); if(e) duel(0,e); continue; }
           if(!truco(0,!n)) return;
         }
@@ -287,7 +303,7 @@ int main(void){
   static const char *info="";
   int mano=0,opt=0,k; u64 sec,ns;
   video_init(); ioPadInit(7); sysUtilRegisterCallback(0,sysevent,NULL);
-  if(setjmp(home)) info="";
+  if(setjmp(home)){ info=""; shout[0]=0; extra=0; }
   for(;;){
     int y=126+opt*29; if(opt==6) y=300;
     blit(menu_bin,1280,720,0,0,640,360);
